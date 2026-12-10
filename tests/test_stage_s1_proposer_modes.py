@@ -98,7 +98,9 @@ class TestStageS1ProposerModes(unittest.TestCase):
         self.assertTrue(res_leaky_1.converged)
         self.assertEqual(res_leaky_1.verified_program.source_detail, "template:#27")
 
-        loop_generic = CEGISLoop(EveConfig(proposer_mode="generic_enumeration", max_falsification_rounds=5))
+        loop_generic = CEGISLoop(
+            EveConfig(proposer_mode="generic_enumeration", max_falsification_rounds=5, use_oe_enumerator=False)
+        )
         res_generic_1 = loop_generic.run_synthesis(vis_evens_sum, oracle_evens_sum, hid_evens_sum)
         self.assertFalse(res_generic_1.converged)
         self.assertEqual(res_generic_1.status, VerificationStatus.COLLAPSED)

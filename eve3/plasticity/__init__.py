@@ -17,6 +17,7 @@ from eve3.plasticity.adapter_bank import (
 )
 from eve3.plasticity.consolidator import (
     Consolidator,
+    SleepConsolidator,
     ConsolidationConfig,
     ConsolidationSample,
     ConsolidationResult,
@@ -31,6 +32,7 @@ __all__ = [
     "AdapterMetadata",
     "BankVersion",
     "Consolidator",
+    "SleepConsolidator",
     "ConsolidationConfig",
     "ConsolidationSample",
     "ConsolidationResult",

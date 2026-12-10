@@ -101,6 +101,8 @@ def compile_operator(body_sexpr_or_ast: Any, arity: int = 1) -> Callable[..., An
 
     def _compiled_op(*args: Any) -> Any:
         call_env = get_default_primitives()
+        for idx, a in enumerate(args):
+            call_env[f"${idx}"] = a
         if arity == 1:
             if args:
                 call_env["x"] = args[0]

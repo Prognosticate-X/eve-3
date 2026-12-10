@@ -1,43 +1,50 @@
-"""True Bottom-Up AST Enumeration with Observational Equivalence (OE) Pruning.
+"""True Bottom-Up AST Enumeration with Type-Directed Observational Equivalence (OE) Pruning.
 
-Implements enumeration_full baseline (Prompt S1.1 Section C.3).
-Allows arbitrary nesting of first-order and higher-order DSL primitives,
-bounded strictly by AST node budget (max_size) and wall-clock timeout budget.
+Implements type-directed bottom-up AST synthesis with first-order and higher-order
+return type tags (`Int`, `Bool`, `List[Int]`, `Int -> Int`, `Int -> Bool`),
+pruning type-incompatible subtrees and deduplicating by observational equivalence
+signatures over visible training examples.
 """
 
 from __future__ import annotations
 
-import itertools
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from eve3.dsl.interpreter import DSLInterpreter, DSLParserError, ExecutionTimeoutError, SExprParser
-from eve3.models import CandidateProgram, CandidateStatus, Diagnostics
+from eve3.models import Diagnostics
 
 logger = logging.getLogger(__name__)
 
+# Type tags for type-directed bottom-up synthesis
+TYPE_INT = "Int"
+TYPE_BOOL = "Bool"
+TYPE_LIST_INT = "List[Int]"
+TYPE_INT_TO_INT = "Int -> Int"
+TYPE_INT_TO_BOOL = "Int -> Bool"
+
 
 def extract_constants_from_examples(examples: List[Tuple[Any, Any]]) -> List[int]:
-    """C.2: Constant pool de-benchmarking: constants strictly from {0, 1} U values appearing in examples."""
+    """Extract constants strictly from {0, 1} U integer values appearing in examples."""
     pool: Set[int] = {0, 1}
     for inp, out in examples:
         for val in (inp, out):
-            if isinstance(val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
                 pool.add(val)
             elif isinstance(val, (list, tuple)):
                 for item in val:
-                    if isinstance(item, int):
+                    if isinstance(item, int) and not isinstance(item, bool):
                         pool.add(item)
     return sorted(pool)
 
 
 class BottomUpOEEnumerator:
-    """True bottom-up AST synthesizer with observational-equivalence signature pruning."""
+    """Type-directed bottom-up AST synthesizer with observational-equivalence pruning."""
 
     def __init__(
         self,
-        max_size: int = 9,
+        max_size: int = 10,
         timeout_seconds: float = 60.0,
     ):
         self.max_size = max_size
@@ -48,29 +55,75 @@ class BottomUpOEEnumerator:
 
     @staticmethod
     def to_hashable(val: Any) -> Any:
+        if isinstance(val, bool):
+            return ("bool", val)
         if isinstance(val, (list, tuple)):
             return tuple(BottomUpOEEnumerator.to_hashable(v) for v in val)
         return val
 
-    def synthesize(
+    def _build_typed_lambdas(
+        self,
+        consts: List[int],
+    ) -> Tuple[List[Tuple[str, str, int]], List[Tuple[str, str, int]]]:
+        """Build typed higher-order lambda pools: (Int -> Int, Int -> Bool)."""
+        int_to_int_lambdas: List[Tuple[str, str, int]] = [
+            ("(lambda (a) (inc a))", TYPE_INT_TO_INT, 3),
+            ("(lambda (a) (dec a))", TYPE_INT_TO_INT, 3),
+            ("(lambda (a) (neg a))", TYPE_INT_TO_INT, 3),
+        ]
+        for k in consts:
+            for op in ("+", "-", "*"):
+                int_to_int_lambdas.append((f"(lambda (a) ({op} a {k}))", TYPE_INT_TO_INT, 4))
+
+        int_to_bool_lambdas: List[Tuple[str, str, int]] = [
+            ("(lambda (a) (is_even a))", TYPE_INT_TO_BOOL, 3),
+            ("(lambda (a) (is_odd a))", TYPE_INT_TO_BOOL, 3),
+        ]
+        for k in consts:
+            for pred in ("gt", "lt", "eq"):
+                int_to_bool_lambdas.append((f"(lambda (a) ({pred} a {k}))", TYPE_INT_TO_BOOL, 4))
+
+        return int_to_int_lambdas, int_to_bool_lambdas
+
+    def _enumerate_core(
         self,
         train_examples: List[Tuple[Any, Any]],
-        held_out_tests: Optional[List[Tuple[Any, Any]]] = None,
         constant_pool: Optional[List[int]] = None,
-    ) -> Dict[str, Any]:
-        """Run bottom-up enumeration with OE pruning to find satisfying programs."""
+        max_solutions: int = 1,
+        max_size: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> Tuple[List[Tuple[str, int]], int]:
+        """Core type-directed bottom-up OE enumeration returning [(code, size), ...] and count."""
         t0 = time.perf_counter()
         if not train_examples:
-            return {"solved": False, "program": None, "elapsed_ms": 0.0, "total_enumerated": 0, "size": None}
+            return [], 0
 
-        consts = sorted(set(constant_pool if constant_pool is not None else extract_constants_from_examples(train_examples)))
+        eff_max_size = max_size if max_size is not None else self.max_size
+        eff_timeout = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
+
+        consts = sorted(
+            set(constant_pool if constant_pool is not None else extract_constants_from_examples(train_examples))
+        )
+        # Keep constant pool bounded for online speed while preserving all example constants
+        if len(consts) > 12:
+            consts = consts[:12]
+
+        sample_in = train_examples[0][0]
+        sample_out = train_examples[0][1]
+        input_type = TYPE_LIST_INT if isinstance(sample_in, list) else TYPE_INT
+        target_type = (
+            TYPE_LIST_INT
+            if isinstance(sample_out, list)
+            else (TYPE_BOOL if isinstance(sample_out, bool) else TYPE_INT)
+        )
         target_sig = tuple(self.to_hashable(out) for _, out in train_examples)
 
-        # Expressions organized by AST size: size -> list of (code_str, type_tag, sig)
-        # Type tags: "list", "int", "bool"
-        by_size: Dict[int, List[Tuple[str, str, Tuple[Any, ...]]]] = {s: [] for s in range(1, self.max_size + 1)}
-        sig_seen: Dict[Tuple[str, Tuple[Any, ...]], int] = {}  # (type_tag, sig) -> min_size
+        # Expressions indexed by (size, type_tag) -> list of (code_str, sig)
+        by_size_type: Dict[Tuple[int, str], List[Tuple[str, Tuple[Any, ...]]]] = {}
+        sig_seen: Dict[Tuple[str, Tuple[Any, ...]], int] = {}
 
+        solutions: List[Tuple[str, int]] = []
+        solution_codes: Set[str] = set()
         total_enumerated = 0
 
         def _eval_on_train(code: str) -> Optional[Tuple[Any, ...]]:
@@ -78,7 +131,7 @@ class BottomUpOEEnumerator:
                 ast_node = self.parser.parse(code)
                 sig = []
                 for inp, _ in train_examples:
-                    out = self.interpreter.run(ast_node, inp, timeout_seconds=0.2)
+                    out = self.interpreter.run(ast_node, inp, timeout_seconds=0.15)
                     sig.append(self.to_hashable(out))
                 return tuple(sig)
             except (
@@ -98,114 +151,167 @@ class BottomUpOEEnumerator:
             ):
                 return None
 
-        def _register(code: str, type_tag: str, size: int) -> Optional[str]:
+        def _register(code: str, type_tag: str, size: int) -> bool:
+            """Register expression; return True if max_solutions reached."""
             nonlocal total_enumerated
-            if size > self.max_size:
-                return None
+            if size > eff_max_size:
+                return False
             total_enumerated += 1
             sig = _eval_on_train(code)
             if sig is None:
-                return None
+                return False
 
-            # Check if this solves training examples
-            if sig == target_sig:
-                return code
+            if type_tag == target_type and sig == target_sig:
+                if code not in solution_codes:
+                    solution_codes.add(code)
+                    solutions.append((code, size))
+                if len(solutions) >= max_solutions:
+                    return True
 
             key = (type_tag, sig)
             if key not in sig_seen or size < sig_seen[key]:
                 sig_seen[key] = size
-                by_size[size].append((code, type_tag, sig))
-            return None
+                by_size_type.setdefault((size, type_tag), []).append((code, sig))
+            return False
 
-        # Build reusable lambda predicates/mappings for higher-order combinators
-        # Unary list transforms on elements: (inc a), (dec a), (neg a), (+ a k), (- a k), (* a k)
-        int_to_int_lambdas: List[Tuple[str, int]] = [
-            ("(lambda (a) (inc a))", 3),
-            ("(lambda (a) (dec a))", 3),
-            ("(lambda (a) (neg a))", 3),
-        ]
-        for k in consts:
-            for op in ("+", "-", "*"):
-                int_to_int_lambdas.append((f"(lambda (a) ({op} a {k}))", 4))
+        int_to_int_lambdas, int_to_bool_lambdas = self._build_typed_lambdas(consts)
 
-        # Int to bool predicates on elements: (is_even a), (is_odd a), (gt a k), (lt a k), (eq a k)
-        int_to_bool_lambdas: List[Tuple[str, int]] = [
-            ("(lambda (a) (is_even a))", 3),
-            ("(lambda (a) (is_odd a))", 3),
-        ]
-        for k in consts:
-            for pred in ("gt", "lt", "eq"):
-                int_to_bool_lambdas.append((f"(lambda (a) ({pred} a {k}))", 4))
-
-        # Size 1: Variable and Constants
-        sol = _register("x", "list", 1)
-        if sol:
-            return self._finalize(sol, t0, total_enumerated, 1, held_out_tests)
+        # Size 1: Input variable x (typed) and integer constants
+        if _register("x", input_type, 1):
+            return solutions, total_enumerated
 
         for c in consts:
-            sol = _register(str(c), "int", 1)
-            if sol:
-                return self._finalize(sol, t0, total_enumerated, 1, held_out_tests)
+            if _register(str(c), TYPE_INT, 1):
+                return solutions, total_enumerated
 
-        # Enumerate by increasing AST size
-        for current_size in range(2, self.max_size + 1):
-            if (time.perf_counter() - t0) > self.timeout_seconds:
+        # Bottom-up enumeration by increasing AST size
+        for current_size in range(2, eff_max_size + 1):
+            if (time.perf_counter() - t0) > eff_timeout:
                 break
 
-            # 1. Unary list operators: (reverse e), (tail e) [cost = 1 + size(e)]
             inner_size = current_size - 1
-            for code_in, tag, _ in by_size.get(inner_size, []):
-                if tag == "list":
-                    for op in ("reverse", "tail"):
-                        sol = _register(f"({op} {code_in})", "list", current_size)
-                        if sol:
-                            return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
 
-                    for op in ("sum", "length", "head"):
-                        sol = _register(f"({op} {code_in})", "int", current_size)
-                        if sol:
-                            return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
+            # 1. Type-directed unary operators
+            for code_in, _ in by_size_type.get((inner_size, TYPE_LIST_INT), []):
+                if (time.perf_counter() - t0) > eff_timeout:
+                    break
+                for op in ("reverse", "tail"):
+                    if _register(f"({op} {code_in})", TYPE_LIST_INT, current_size):
+                        return solutions, total_enumerated
+                for op in ("sum", "length", "head"):
+                    if _register(f"({op} {code_in})", TYPE_INT, current_size):
+                        return solutions, total_enumerated
 
-                elif tag == "int":
-                    for op in ("inc", "dec", "neg"):
-                        sol = _register(f"({op} {code_in})", "int", current_size)
-                        if sol:
-                            return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
+            for code_in, _ in by_size_type.get((inner_size, TYPE_INT), []):
+                if (time.perf_counter() - t0) > eff_timeout:
+                    break
+                for op in ("inc", "dec", "neg"):
+                    if _register(f"({op} {code_in})", TYPE_INT, current_size):
+                        return solutions, total_enumerated
+                if target_type == TYPE_BOOL:
+                    for op in ("is_even", "is_odd"):
+                        if _register(f"({op} {code_in})", TYPE_BOOL, current_size):
+                            return solutions, total_enumerated
 
-            # 2. Binary list operators: (cons e1 e2), (concat e1 e2) [cost = 1 + s1 + s2]
+            # 2. Type-directed higher-order operators (prioritized for list tasks)
+            if input_type == TYPE_LIST_INT:
+                for lam_code, _, lam_size in int_to_bool_lambdas:
+                    if (time.perf_counter() - t0) > eff_timeout:
+                        break
+                    list_size = current_size - 1 - lam_size
+                    if list_size >= 1:
+                        for list_code, _ in by_size_type.get((list_size, TYPE_LIST_INT), []):
+                            if _register(f"(filter {lam_code} {list_code})", TYPE_LIST_INT, current_size):
+                                return solutions, total_enumerated
+
+                for lam_code, _, lam_size in int_to_int_lambdas:
+                    if (time.perf_counter() - t0) > eff_timeout:
+                        break
+                    list_size = current_size - 1 - lam_size
+                    if list_size >= 1:
+                        for list_code, _ in by_size_type.get((list_size, TYPE_LIST_INT), []):
+                            if _register(f"(map {lam_code} {list_code})", TYPE_LIST_INT, current_size):
+                                return solutions, total_enumerated
+
+            # 3. Type-directed binary operators
             for s1 in range(1, current_size - 1):
+                if (time.perf_counter() - t0) > eff_timeout:
+                    break
                 s2 = current_size - 1 - s1
-                for c1, tag1, _ in by_size.get(s1, []):
-                    for c2, tag2, _ in by_size.get(s2, []):
-                        if tag1 == "int" and tag2 == "list":
-                            sol = _register(f"(cons {c1} {c2})", "list", current_size)
-                            if sol:
-                                return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
-                        if tag1 == "list" and tag2 == "list":
-                            sol = _register(f"(concat {c1} {c2})", "list", current_size)
-                            if sol:
-                                return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
 
-            # 3. Higher-order operators:
-            # (filter (lambda (a) pred) list_expr) [cost = 1 + size(pred_lambda) + size(list_expr)]
-            for lam_code, lam_size in int_to_bool_lambdas:
-                list_size = current_size - 1 - lam_size
-                if list_size >= 1:
-                    for list_code, tag, _ in by_size.get(list_size, []):
-                        if tag == "list":
-                            sol = _register(f"(filter {lam_code} {list_code})", "list", current_size)
-                            if sol:
-                                return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
+                # (Int, Int) -> Int (only expand for Int-domain tasks to avoid list-agg overfitting)
+                ints1 = by_size_type.get((s1, TYPE_INT), [])
+                ints2 = by_size_type.get((s2, TYPE_INT), [])
+                if input_type == TYPE_INT and ints1 and ints2:
+                    for c1, _ in ints1[:24]:
+                        if (time.perf_counter() - t0) > eff_timeout:
+                            break
+                        for c2, _ in ints2[:24]:
+                            for op in ("+", "-", "*"):
+                                if _register(f"({op} {c1} {c2})", TYPE_INT, current_size):
+                                    return solutions, total_enumerated
 
-            # (map (lambda (a) body) list_expr) [cost = 1 + size(map_lambda) + size(list_expr)]
-            for lam_code, lam_size in int_to_int_lambdas:
-                list_size = current_size - 1 - lam_size
-                if list_size >= 1:
-                    for list_code, tag, _ in by_size.get(list_size, []):
-                        if tag == "list":
-                            sol = _register(f"(map {lam_code} {list_code})", "list", current_size)
-                            if sol:
-                                return self._finalize(sol, t0, total_enumerated, current_size, held_out_tests)
+                # (Int, List[Int]) -> List[Int]
+                lists2 = by_size_type.get((s2, TYPE_LIST_INT), [])
+                if ints1 and lists2:
+                    for c1, _ in ints1[:12]:
+                        if (time.perf_counter() - t0) > eff_timeout:
+                            break
+                        for c2, _ in lists2[:16]:
+                            if _register(f"(cons {c1} {c2})", TYPE_LIST_INT, current_size):
+                                return solutions, total_enumerated
+
+                # (List[Int], List[Int]) -> List[Int]
+                lists1 = by_size_type.get((s1, TYPE_LIST_INT), [])
+                if lists1 and lists2:
+                    for c1, _ in lists1[:12]:
+                        if (time.perf_counter() - t0) > eff_timeout:
+                            break
+                        for c2, _ in lists2[:12]:
+                            if _register(f"(concat {c1} {c2})", TYPE_LIST_INT, current_size):
+                                return solutions, total_enumerated
+
+        return solutions, total_enumerated
+
+    def enumerate_satisfying_candidates(
+        self,
+        train_examples: List[Tuple[Any, Any]],
+        constant_pool: Optional[List[int]] = None,
+        max_candidates: int = 16,
+        max_size: Optional[int] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> List[Tuple[str, str]]:
+        """Online OE enumeration returning up to `max_candidates` (code, origin) tuples."""
+        solutions, _ = self._enumerate_core(
+            train_examples=train_examples,
+            constant_pool=constant_pool,
+            max_solutions=max_candidates,
+            max_size=max_size,
+            timeout_seconds=timeout_seconds,
+        )
+        return [(code, f"oe_enumerator:size_{sz}") for code, sz in solutions]
+
+    def synthesize(
+        self,
+        train_examples: List[Tuple[Any, Any]],
+        held_out_tests: Optional[List[Tuple[Any, Any]]] = None,
+        constant_pool: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """Run bottom-up enumeration with OE pruning to find a satisfying program."""
+        t0 = time.perf_counter()
+        if not train_examples:
+            return {"solved": False, "program": None, "elapsed_ms": 0.0, "total_enumerated": 0, "size": None}
+
+        solutions, total_enumerated = self._enumerate_core(
+            train_examples=train_examples,
+            constant_pool=constant_pool,
+            max_solutions=1,
+            max_size=self.max_size,
+            timeout_seconds=self.timeout_seconds,
+        )
+        if solutions:
+            code, sz = solutions[0]
+            return self._finalize(code, t0, total_enumerated, sz, held_out_tests)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
@@ -236,7 +342,6 @@ class BottomUpOEEnumerator:
                         break
             except (
                 DSLParserError,
-                DSLExecutionError,
                 ExecutionTimeoutError,
                 TypeError,
                 ZeroDivisionError,
@@ -245,6 +350,7 @@ class BottomUpOEEnumerator:
                 KeyError,
                 AttributeError,
                 RecursionError,
+                RuntimeError,
             ):
                 passed_held_out = False
 

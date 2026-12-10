@@ -33,9 +33,13 @@ class EveConfig:
     # System 1: Hypothesis Proposer
     proposer_mode: str = "generic_enumeration"
     enumerator_max_depth: int = 4
+    use_oe_enumerator: bool = True
+    oe_max_size: int = 10
+    oe_timeout_seconds: float = 2.0
     model_name: str = "mlx-community/Qwen2.5-Coder-3B-Instruct-4bit"
     max_hypotheses_per_round: int = 16
     generation_temperature: float = 0.7
+    llm_max_repair_rounds: int = 2
     sandbox_timeout_seconds: float = 1.0
     max_ast_depth: int = 8
     sandbox_max_output_size: int = 1000

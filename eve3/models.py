@@ -32,6 +32,12 @@ class Diagnostics:
     llm_raw_candidates: int = 0
     llm_syntax_valid_candidates: int = 0
     llm_sandbox_passed_candidates: int = 0
+    llm_syntax_invalid: int = 0
+    llm_exec_error: int = 0
+    llm_wrong_output: int = 0
+    llm_passed: int = 0
+    llm_repair_rounds: int = 0
+    llm_round_accounting: List[Dict[str, int]] = field(default_factory=list)
     sandbox_rejections: Dict[str, int] = field(default_factory=dict)
     swallowed_errors: Dict[str, int] = field(default_factory=dict)
     swallowed_error_details: Dict[str, Dict[str, int]] = field(default_factory=dict)
@@ -80,6 +86,31 @@ class Diagnostics:
             t.llm_syntax_valid_candidates += syntax_valid
             t.llm_sandbox_passed_candidates += sandbox_passed
 
+    def record_llm_round_accounting(
+        self,
+        round_idx: int,
+        syntax_invalid: int,
+        exec_error: int,
+        wrong_output: int,
+        passed: int,
+    ) -> None:
+        entry = {
+            "round": int(round_idx),
+            "syntax_invalid": int(syntax_invalid),
+            "exec_error": int(exec_error),
+            "wrong_output": int(wrong_output),
+            "passed": int(passed),
+            "total": int(syntax_invalid + exec_error + wrong_output + passed),
+        }
+        for t in self._targets():
+            t.llm_syntax_invalid += entry["syntax_invalid"]
+            t.llm_exec_error += entry["exec_error"]
+            t.llm_wrong_output += entry["wrong_output"]
+            t.llm_passed += entry["passed"]
+            if round_idx > 0:
+                t.llm_repair_rounds += 1
+            t.llm_round_accounting.append(dict(entry))
+
     def record_sandbox_rejection(self, exc: BaseException) -> None:
         exc_type = type(exc).__name__
         for t in self._targets():
@@ -103,6 +134,12 @@ class Diagnostics:
         self.llm_raw_candidates = 0
         self.llm_syntax_valid_candidates = 0
         self.llm_sandbox_passed_candidates = 0
+        self.llm_syntax_invalid = 0
+        self.llm_exec_error = 0
+        self.llm_wrong_output = 0
+        self.llm_passed = 0
+        self.llm_repair_rounds = 0
+        self.llm_round_accounting.clear()
         self.sandbox_rejections.clear()
         self.swallowed_errors.clear()
         self.swallowed_error_details.clear()
@@ -118,6 +155,12 @@ class Diagnostics:
             "llm_raw_candidates": self.llm_raw_candidates,
             "llm_syntax_valid_candidates": self.llm_syntax_valid_candidates,
             "llm_sandbox_passed_candidates": self.llm_sandbox_passed_candidates,
+            "llm_syntax_invalid": self.llm_syntax_invalid,
+            "llm_exec_error": self.llm_exec_error,
+            "llm_wrong_output": self.llm_wrong_output,
+            "llm_passed": self.llm_passed,
+            "llm_repair_rounds": self.llm_repair_rounds,
+            "llm_round_accounting": [dict(r) for r in self.llm_round_accounting],
             "sandbox_rejections": dict(self.sandbox_rejections),
             "swallowed_errors": dict(self.swallowed_errors),
             "swallowed_error_details": {k: dict(v) for k, v in self.swallowed_error_details.items()},

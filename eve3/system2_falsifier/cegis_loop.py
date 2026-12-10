@@ -6,9 +6,11 @@ and updates Bayesian posterior distributions with explicit verification statuses
 
 from enum import Enum
 import logging
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from eve3.config import EveConfig
+from eve3.discovery.tree import DiscoveryTree
 from eve3.dsl.interpreter import DSLParserError, ExecutionTimeoutError
 from eve3.models import Diagnostics, active_diagnostics_scope
 from eve3.system1_proposer.generator import HypothesisGenerator
@@ -42,6 +44,7 @@ class CEGISResult:
         surviving_candidates: List[CandidateProgram],
         held_out_accuracy: Optional[float] = None,
         diagnostics: Optional[Diagnostics] = None,
+        discovery_tree: Optional[DiscoveryTree] = None,
     ):
         self.status = status
         self.verified_program = verified_program
@@ -51,6 +54,7 @@ class CEGISResult:
         self.surviving_candidates = surviving_candidates
         self.held_out_accuracy = held_out_accuracy
         self.diagnostics = diagnostics if diagnostics is not None else Diagnostics()
+        self.discovery_tree = discovery_tree
 
     @property
     def converged(self) -> bool:
@@ -87,6 +91,19 @@ class CEGISLoop:
         )
         self.distinguisher = SMTDistinguisher()
 
+    @staticmethod
+    def _softmax_behavior_probs(scored_items: List[Tuple[str, float]]) -> Dict[str, float]:
+        """Compute normalized softmax behavior policy distribution mu(a|s)."""
+        if not scored_items:
+            return {}
+        max_s = max(score for _, score in scored_items)
+        exps = [math.exp(max(-50.0, min(50.0, score - max_s))) for _, score in scored_items]
+        total = sum(exps)
+        if total <= 0.0:
+            uniform = 1.0 / len(scored_items)
+            return {label: uniform for label, _ in scored_items}
+        return {label: e / total for (label, _), e in zip(scored_items, exps)}
+
     def run_synthesis(
         self,
         initial_examples: List[Tuple[Any, Any]],
@@ -96,8 +113,10 @@ class CEGISLoop:
         library_primitives: Optional[List[str]] = None,
         search_strategy: str = "hybrid",
     ) -> CEGISResult:
-        """Run active falsification loop and validate against held-out tests."""
+        """Run active falsification loop, build online branching DiscoveryTree, and validate."""
         run_diag = Diagnostics()
+        tree = DiscoveryTree(task_id=task_family)
+
         with active_diagnostics_scope(run_diag):
             current_examples = list(initial_examples)
             probes_used: List[Tuple[Any, Any]] = []
@@ -109,6 +128,22 @@ class CEGISLoop:
                 max_candidates=self.config.max_hypotheses_per_round,
             )
 
+            current_parent_id = tree.add_node(
+                action_type="propose",
+                payload={
+                    "task_family": task_family,
+                    "strategy": search_strategy,
+                    "num_hypotheses": len(hypotheses),
+                    "candidates": [h.code_str for h in hypotheses[:8]],
+                },
+                parent_id=None,
+                cost=1.0,
+                outcome="success" if hypotheses else "falsified",
+                available_actions=["propose"],
+                behavior_probs={"propose": 1.0},
+                behavior_prob=1.0,
+            )
+
             if not hypotheses:
                 return CEGISResult(
                     status=VerificationStatus.COLLAPSED,
@@ -118,6 +153,7 @@ class CEGISLoop:
                     final_beliefs=[],
                     surviving_candidates=[],
                     diagnostics=run_diag,
+                    discovery_tree=tree,
                 )
 
             beliefs = self.prober.initialize_beliefs(hypotheses)
@@ -135,6 +171,8 @@ class CEGISLoop:
                         held_out_tests=held_out_tests,
                         task_family=task_family,
                         diagnostics=run_diag,
+                        discovery_tree=tree,
+                        parent_node_id=current_parent_id,
                     )
 
                 # Generate candidate probes across all hypothesis pairs
@@ -150,7 +188,6 @@ class CEGISLoop:
                 novel_probes = [p.value for p in probe_candidates if repr(p.value) not in seen_inputs]
 
                 if not novel_probes:
-                    # No more distinguishing probes found
                     best_idx = max(range(len(beliefs)), key=lambda i: beliefs[i])
                     return self._finalize_result(
                         candidate=hypotheses[best_idx],
@@ -161,11 +198,13 @@ class CEGISLoop:
                         held_out_tests=held_out_tests,
                         task_family=task_family,
                         diagnostics=run_diag,
+                        discovery_tree=tree,
+                        parent_node_id=current_parent_id,
                     )
 
-                # Select probe based on configured probe_strategy
+                # Select probe based on configured probe_strategy and record behavior distribution
+                scored_pool: List[Tuple[str, Any, float]] = []
                 if self.config.probe_strategy == "none":
-                    # Baseline_A: No active probe falsification
                     best_idx = max(range(len(beliefs)), key=lambda i: beliefs[i])
                     return self._finalize_result(
                         candidate=hypotheses[best_idx],
@@ -176,14 +215,23 @@ class CEGISLoop:
                         held_out_tests=held_out_tests,
                         task_family=task_family,
                         diagnostics=run_diag,
+                        discovery_tree=tree,
+                        parent_node_id=current_parent_id,
                     )
                 elif self.config.probe_strategy == "random":
-                    # Baseline_Random: Random novel probe selection without IG maximization
                     import random
                     best_x = random.Random(42 + round_idx).choice(novel_probes)
+                    uniform_p = 1.0 / len(novel_probes)
+                    behavior_probs = {f"probe:{repr(p)}": uniform_p for p in novel_probes[:8]}
+                    scored_pool = [(f"probe:{repr(p)}", p, 0.0) for p in novel_probes[:8]]
+                    chosen_score = 0.0
                 else:
-                    # Default: "bayesian_ig"
-                    best_x, score = self.prober.select_best_probe(hypotheses, beliefs, novel_probes)
+                    # Default: "bayesian_ig" — score candidate probes for behavior distribution
+                    for p in novel_probes[:8]:
+                        ig = self.prober.compute_information_gain(hypotheses, beliefs, p)
+                        sc = ig - self.prober.cost_penalty_lambda * 1.0
+                        scored_pool.append((f"probe:{repr(p)}", p, sc))
+                    best_x, chosen_score = self.prober.select_best_probe(hypotheses, beliefs, novel_probes)
                     if best_x is None:
                         best_idx = max(range(len(beliefs)), key=lambda i: beliefs[i])
                         return self._finalize_result(
@@ -195,7 +243,18 @@ class CEGISLoop:
                             held_out_tests=held_out_tests,
                             task_family=task_family,
                             diagnostics=run_diag,
+                            discovery_tree=tree,
+                            parent_node_id=current_parent_id,
                         )
+                    chosen_label = f"probe:{repr(best_x)}"
+                    if not any(lbl == chosen_label for lbl, _, _ in scored_pool):
+                        scored_pool.append((chosen_label, best_x, float(chosen_score)))
+                    behavior_probs = self._softmax_behavior_probs(
+                        [(lbl, sc) for lbl, _, sc in scored_pool]
+                    )
+
+                chosen_label = f"probe:{repr(best_x)}"
+                mu_chosen = behavior_probs.get(chosen_label, 1.0 / max(1, len(scored_pool)))
 
                 # Query Oracle (count all invocations, including failed ones)
                 self.diagnostics.record_oracle_query()
@@ -228,10 +287,73 @@ class CEGISLoop:
                 # Prune hypotheses with negligible belief (falsified)
                 survivors = []
                 survivor_beliefs = []
+                falsified_codes: List[str] = []
                 for h, b in zip(hypotheses, beliefs):
                     if b > 1e-4 and not getattr(h, "falsified", False):
                         survivors.append(h)
                         survivor_beliefs.append(b)
+                    else:
+                        falsified_codes.append(h.code_str)
+
+                # Mount chosen probe and alternative candidate branches onto DiscoveryTree
+                chosen_probe_node_id = tree.add_node(
+                    action_type="probe",
+                    payload={
+                        "round": round_idx,
+                        "probe_input": best_x,
+                        "oracle_output": oracle_y,
+                        "ig_score": float(chosen_score),
+                        "survivors_after": len(survivors),
+                        "falsified_count": len(falsified_codes),
+                        "task_family": task_family,
+                    },
+                    parent_id=current_parent_id,
+                    cost=1.0,
+                    outcome="success" if survivors else "falsified",
+                    available_actions=list(behavior_probs.keys()),
+                    behavior_probs=behavior_probs,
+                    behavior_prob=mu_chosen,
+                )
+
+                # Attach unchosen alternative probe candidates as sibling branches
+                for alt_label, alt_probe, alt_score in scored_pool:
+                    if alt_label == chosen_label:
+                        continue
+                    tree.add_node(
+                        action_type="probe",
+                        payload={
+                            "round": round_idx,
+                            "probe_input": alt_probe,
+                            "ig_score": float(alt_score),
+                            "task_family": task_family,
+                            "chosen": False,
+                        },
+                        parent_id=current_parent_id,
+                        cost=1.0,
+                        outcome="unexplored_branch",
+                        available_actions=list(behavior_probs.keys()),
+                        behavior_probs=behavior_probs,
+                        behavior_prob=behavior_probs.get(alt_label, 1.0 / max(1, len(scored_pool))),
+                    )
+
+                # Record falsified candidate branch if any were eliminated
+                if falsified_codes:
+                    tree.add_node(
+                        action_type="falsify",
+                        payload={
+                            "code": falsified_codes[0],
+                            "falsified_codes": falsified_codes[:4],
+                            "counterexample": (best_x, oracle_y),
+                            "task_family": task_family,
+                        },
+                        parent_id=chosen_probe_node_id,
+                        cost=0.5,
+                        outcome="falsified",
+                        behavior_probs={"falsify": 1.0},
+                        behavior_prob=1.0,
+                    )
+
+                current_parent_id = chosen_probe_node_id
 
                 if not survivors:
                     repropose_count += 1
@@ -244,12 +366,26 @@ class CEGISLoop:
                             final_beliefs=[],
                             surviving_candidates=[],
                             diagnostics=run_diag,
+                            discovery_tree=tree,
                         )
                     # Version space collapse: re-generate hypotheses with updated examples
                     hypotheses = self.search_controller.propose_candidates(
                         examples=current_examples,
                         strategy=search_strategy,
                         max_candidates=self.config.max_hypotheses_per_round,
+                    )
+                    current_parent_id = tree.add_node(
+                        action_type="propose",
+                        payload={
+                            "task_family": task_family,
+                            "repropose_round": repropose_count,
+                            "num_hypotheses": len(hypotheses),
+                        },
+                        parent_id=current_parent_id,
+                        cost=1.0,
+                        outcome="success" if hypotheses else "falsified",
+                        behavior_probs={"propose": 1.0},
+                        behavior_prob=1.0,
                     )
                     if not hypotheses:
                         return CEGISResult(
@@ -260,6 +396,7 @@ class CEGISLoop:
                             final_beliefs=[],
                             surviving_candidates=[],
                             diagnostics=run_diag,
+                            discovery_tree=tree,
                         )
                     beliefs = self.prober.initialize_beliefs(hypotheses)
                 else:
@@ -278,6 +415,8 @@ class CEGISLoop:
                 held_out_tests=held_out_tests,
                 task_family=task_family,
                 diagnostics=run_diag,
+                discovery_tree=tree,
+                parent_node_id=current_parent_id,
             )
 
     def _finalize_result(
@@ -290,6 +429,8 @@ class CEGISLoop:
         held_out_tests: Optional[List[Tuple[Any, Any]]],
         task_family: str,
         diagnostics: Optional[Diagnostics] = None,
+        discovery_tree: Optional[DiscoveryTree] = None,
+        parent_node_id: Optional[str] = None,
     ) -> CEGISResult:
         """Evaluate candidate on held-out tests and assign honest verification status."""
         import time
@@ -331,6 +472,21 @@ class CEGISLoop:
             )
             candidate.attach_evidence(evidence)
 
+            if discovery_tree is not None:
+                discovery_tree.add_node(
+                    action_type="verify",
+                    payload={
+                        "code": candidate.code_str,
+                        "task_family": task_family,
+                        "held_out_accuracy": accuracy,
+                    },
+                    parent_id=parent_node_id,
+                    cost=0.5,
+                    outcome="verified" if is_verified else "falsified",
+                    behavior_probs={"verify": 1.0},
+                    behavior_prob=1.0,
+                )
+
             if is_verified:
                 if self.knowledge_library is not None:
                     self.knowledge_library.record_verified_program(
@@ -345,6 +501,7 @@ class CEGISLoop:
                     surviving_candidates=survivors,
                     held_out_accuracy=1.0,
                     diagnostics=diagnostics,
+                    discovery_tree=discovery_tree,
                 )
             else:
                 return CEGISResult(
@@ -356,6 +513,7 @@ class CEGISLoop:
                     surviving_candidates=survivors,
                     held_out_accuracy=accuracy,
                     diagnostics=diagnostics,
+                    discovery_tree=discovery_tree,
                 )
 
         # No held-out tests provided
@@ -365,6 +523,20 @@ class CEGISLoop:
             passed=True,
         )
         candidate.attach_evidence(evidence)
+        if discovery_tree is not None:
+            discovery_tree.add_node(
+                action_type="verify",
+                payload={
+                    "code": candidate.code_str,
+                    "task_family": task_family,
+                    "held_out_accuracy": None,
+                },
+                parent_id=parent_node_id,
+                cost=0.5,
+                outcome="verified",
+                behavior_probs={"verify": 1.0},
+                behavior_prob=1.0,
+            )
         return CEGISResult(
             status=VerificationStatus.CONSISTENT_WITH_OBSERVATIONS,
             verified_program=candidate,
@@ -374,5 +546,6 @@ class CEGISLoop:
             surviving_candidates=survivors,
             held_out_accuracy=None,
             diagnostics=diagnostics,
+            discovery_tree=discovery_tree,
         )
 
