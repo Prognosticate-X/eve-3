@@ -76,8 +76,8 @@ class TestStageS3DedupAndPromptAlignment:
         examples = [([1, 2], [2, 3])]
 
         prompt16 = gen.build_prompt(examples, num_candidates=16)
-        assert "generate 16 candidate DSL programs" in prompt16
-        assert "generate 5 candidate DSL programs" not in prompt16
+        assert "generate 16 distinct valid DSL programs" in prompt16
+        assert "generate 5 " not in prompt16
 
         prompt8 = gen.build_prompt(examples, num_candidates=8)
-        assert "generate 8 candidate DSL programs" in prompt8
+        assert "generate 8 distinct valid DSL programs" in prompt8

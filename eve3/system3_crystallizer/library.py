@@ -15,12 +15,18 @@ class KnowledgeLibrary:
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     @contextmanager
     def _connection(self):
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+        except sqlite3.Error:
+            pass
         try:
             yield conn
         finally:
@@ -81,6 +87,20 @@ class KnowledgeLibrary:
                     version INTEGER DEFAULT 1,
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS python_patterns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    ast_hash TEXT UNIQUE NOT NULL,
+                    signature TEXT NOT NULL,
+                    task_family TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    reuse_count INTEGER DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    last_used_at REAL NOT NULL
                 )
             """)
             conn.commit()
@@ -288,4 +308,53 @@ class KnowledgeLibrary:
                     (row["name"], row["pattern_sexpr"], row["arity"], 10.0, len(families) or 1, time.time()),
                 )
             conn.commit()
+
+    def record_python_pattern(
+        self,
+        name: str,
+        code: str,
+        ast_hash: str,
+        signature: str,
+        task_family: str = "general",
+        description: str = "",
+    ) -> int:
+        """Insert or increment reuse count for a verified reusable Python pattern."""
+        now = time.time()
+        with self._connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM python_patterns WHERE ast_hash = ?", (ast_hash,))
+            row = cursor.fetchone()
+            if row:
+                pat_id = int(row["id"])
+                cursor.execute(
+                    """
+                    UPDATE python_patterns
+                    SET reuse_count = reuse_count + 1,
+                        last_used_at = ?,
+                        description = CASE WHEN ? != '' THEN ? ELSE description END
+                    WHERE id = ?
+                    """,
+                    (now, description, description, pat_id),
+                )
+                conn.commit()
+                return pat_id
+            cursor.execute(
+                """
+                INSERT INTO python_patterns
+                (name, code, ast_hash, signature, task_family, description, reuse_count, created_at, last_used_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (name, code, ast_hash, signature, task_family, description, now, now),
+            )
+            conn.commit()
+            return int(cursor.lastrowid)
+
+    def get_python_patterns(self) -> List[Dict[str, Any]]:
+        """Fetch all stored verified Python patterns ordered by reuse count."""
+        with self._connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM python_patterns ORDER BY reuse_count DESC, last_used_at DESC"
+            )
+            return [dict(row) for row in cursor.fetchall()]
 

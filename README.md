@@ -218,6 +218,9 @@ eve-3/
 git clone https://github.com/Prognosticate-X/eve-3.git
 cd eve-3
 pip install -e .
+
+# Recommended for Agent integration (Z3, Hypothesis, and MCP server)
+pip install -e ".[agent]"
 ```
 
 ### Running Test Suite
@@ -254,6 +257,55 @@ if result.converged:
     print(f"Synthesized Program: {result.verified_program.code_str}")
     print(f"Held-out Accuracy: {result.held_out_accuracy * 100:.1f}%")
 ```
+
+---
+
+## 🔌 Universal Agent Integration (SDK, MCP & Plugin)
+
+EVE-3 follows a **Single Core, Multi-Adapter** design so host Agents serve as **System 1** (proposing candidates and conversing with users) while EVE-3 provides deterministic **System 2 + System 3** capabilities (active disambiguation, hard-isolated subprocess verification, and SQLite WAL knowledge crystallization).
+
+### Unified 5-Tool Surface
+
+| Tool | Description |
+| :--- | :--- |
+| `eve3_verify` | Runs candidate code (`python_pure` AST whitelist or `dsl`) inside a hard-isolated `ProcessSandbox` subprocess with hard wall-clock timeouts and structured failure feedback. |
+| `eve3_distinguish` | Compares 2+ candidates and returns the highest Bayesian Information Gain boundary input (probe) where their outputs differ — ideal for disambiguating specs or differential testing. |
+| `eve3_synthesize` | Runs EVE-3 search + active falsification on `dsl` examples, returning the best MDL program and any remaining distinguishing probe. |
+| `eve3_crystallize` | Persists verified reusable logic into SQLite WAL storage (AST Anti-Unification + CELF for `dsl`; AST-hashed pattern deduplication for `python_pure`). |
+| `eve3_recall` | Retrieves crystallized DSL operators and verified Python patterns by keyword, signature, or task family. |
+
+### 1. Python Agent SDK (`EveToolkit`)
+```python
+from eve3 import EveToolkit
+
+toolkit = EveToolkit(db_path=".eve3/library.db")
+openai_tools = toolkit.to_openai_tools()       # OpenAI / Gemini function calling
+anthropic_tools = toolkit.to_anthropic_tools() # Anthropic tool use
+
+res = toolkit.dispatch("eve3_distinguish", {
+    "candidates": [
+        "def agg(xs):\n    return max(xs) if xs else 0",
+        "def agg(xs):\n    return max([x for x in xs if x > 0], default=0)",
+    ],
+    "examples": [{"input": [5], "output": 5}, {"input": [2, 8], "output": 8}],
+    "domain": "python_pure",
+})
+print(res["summary"])
+```
+Run the standalone demo with `python examples/agent_sdk_quickstart.py`.
+
+### 2. MCP Server (`eve3-mcp`)
+Compatible with both `mcp>=2.0` (`MCPServer`) and `mcp 1.x` (`FastMCP`). Internal `stdout` output is redirected to `stderr` during tool calls to keep `stdio` JSON-RPC framing clean.
+
+```bash
+eve3-mcp --transport stdio --db ~/.eve3/library.db
+# or
+python -m eve3.adapters.mcp_server --transport stdio
+```
+Copy-paste configuration for Cursor, Claude Code, Antigravity, or any MCP client is available in [`examples/mcp_client_config.json`](examples/mcp_client_config.json).
+
+### 3. Antigravity Plugin Bundle
+Copy [`plugins/eve3-verifier/`](plugins/eve3-verifier/) to `~/.gemini/config/plugins/eve3-verifier/` (`%USERPROFILE%\.gemini\config\plugins\eve3-verifier\` on Windows) and enable it under **Customizations / Plugins**. It bundles `plugin.json`, `mcp_config.json`, and the `eve3-active-verification` skill.
 
 ---
 
