@@ -7,5 +7,6 @@ __version__ = "0.1.0"
 __author__ = "Prognosticate X"
 
 from eve3.config import EveConfig
+from eve3.sdk.toolkit import EveToolkit
 
-__all__ = ["EveConfig", "__version__"]
+__all__ = ["EveConfig", "EveToolkit", "__version__"]

@@ -218,6 +218,9 @@ eve-3/
 git clone https://github.com/Prognosticate-X/eve-3.git
 cd eve-3
 pip install -e .
+
+# 推荐：安装 Agent 集成完整依赖（含 Z3、Hypothesis 与 MCP Server）
+pip install -e ".[agent]"
 ```
 
 ### 运行全套单元测试
@@ -254,6 +257,55 @@ if result.converged:
     print(f"成功合成程序: {result.verified_program.code_str}")
     print(f"隐藏测试集准确率: {result.held_out_accuracy * 100:.1f}%")
 ```
+
+---
+
+## 🔌 通用 Agent 集成（Python SDK / MCP Server / 插件）
+
+EVE-3 采用 **一核多端（Single Core, Multi-Adapter）** 架构：主 Agent 负责 **System 1**（理解意图、生成候选方案、与用户交互），EVE-3 作为确定性外挂提供 **System 2 + System 3** 能力（主动反例消歧、子进程硬隔离沙箱验证、SQLite WAL 知识结晶与复用检索）。
+
+### 统一的 5 个核心工具
+
+| 工具名 | 说明 |
+| :--- | :--- |
+| `eve3_verify` | 在子进程硬隔离 `ProcessSandbox` 中验证候选代码（支持 `python_pure` AST 白名单与 `dsl`），具备硬超时强杀与结构化报错反馈。 |
+| `eve3_distinguish` | 对比 2 个及以上候选实现，输出最大贝叶斯信息增益（IG）的边界区分输入（探针），用于需求消歧或差分测试。 |
+| `eve3_synthesize` | 在 `dsl` 域根据输入输出示例运行搜索与主动证伪，返回 MDL 最优程序及残留歧义探针。 |
+| `eve3_crystallize` | 将验证通过的可复用逻辑沉淀到本地 SQLite WAL 知识库（`dsl` 采用 AST 反合一 + CELF；`python_pure` 采用 AST 哈希去重存储）。 |
+| `eve3_recall` | 按关键词、签名或任务族检索已结晶的 DSL 算子与已验证 Python 模式。 |
+
+### 1. 自研 Python Agent SDK（`EveToolkit`）
+```python
+from eve3 import EveToolkit
+
+toolkit = EveToolkit(db_path=".eve3/library.db")
+openai_tools = toolkit.to_openai_tools()       # 兼容 OpenAI / Gemini Function Calling
+anthropic_tools = toolkit.to_anthropic_tools() # 兼容 Anthropic Tool Use
+
+res = toolkit.dispatch("eve3_distinguish", {
+    "candidates": [
+        "def agg(xs):\n    return max(xs) if xs else 0",
+        "def agg(xs):\n    return max([x for x in xs if x > 0], default=0)",
+    ],
+    "examples": [{"input": [5], "output": 5}, {"input": [2, 8], "output": 8}],
+    "domain": "python_pure",
+})
+print(res["summary"])
+```
+可直接运行完整示例：`python examples/agent_sdk_quickstart.py`。
+
+### 2. MCP Server（`eve3-mcp`）
+同时兼容 `mcp>=2.0`（`MCPServer`）与 `mcp 1.x`（`FastMCP`），工具调用期间自动将内部 `stdout` 重定向至 `stderr`，避免污染 `stdio` JSON-RPC 协议帧。
+
+```bash
+eve3-mcp --transport stdio --db ~/.eve3/library.db
+# 或
+python -m eve3.adapters.mcp_server --transport stdio
+```
+Cursor / Claude Code / Antigravity 等客户端的通用配置片段见 [`examples/mcp_client_config.json`](examples/mcp_client_config.json)。
+
+### 3. Antigravity 插件包
+将 [`plugins/eve3-verifier/`](plugins/eve3-verifier/) 复制到 `~/.gemini/config/plugins/eve3-verifier/`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\eve3-verifier\`），在 **Customizations / Plugins** 中启用即可。插件内含 `plugin.json`、`mcp_config.json` 与 `eve3-active-verification` Skill 工作流规范。
 
 ---
 

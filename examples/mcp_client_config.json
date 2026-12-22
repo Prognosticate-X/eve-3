@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "eve3-verifier": {
+      "command": "eve3-mcp",
+      "args": ["--transport", "stdio", "--db", "~/.eve3/library.db"]
+    }
+  }
+}
+

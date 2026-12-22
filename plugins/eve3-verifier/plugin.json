@@ -1,0 +1,13 @@
+{
+  "name": "eve3-verifier",
+  "displayName": "EVE-3 Active Verifier",
+  "version": "0.2.0",
+  "description": "Neurosymbolic active verification, Bayesian distinguishing probe synthesis, hard-isolated sandbox execution, and reusable pattern crystallization for AI Agents.",
+  "suggestedPrompts": [
+    "Compare these two Python implementations and find the minimal input where they behave differently",
+    "Verify this candidate function against edge cases in an isolated sandbox and report any failures",
+    "Save this verified helper pattern into the EVE-3 library and recall similar patterns later"
+  ],
+  "repository": "https://github.com/Prognosticate-X/eve-3"
+}
+

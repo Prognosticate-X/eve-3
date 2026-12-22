@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "eve3-verifier": {
+      "command": "python",
+      "args": ["-m", "eve3.adapters.mcp_server", "--transport", "stdio"],
+      "env": {
+        "EVE3_DB_PATH": "${HOME}/.eve3/library.db"
+      }
+    }
+  }
+}
+

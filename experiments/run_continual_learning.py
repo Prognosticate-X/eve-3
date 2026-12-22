@@ -63,7 +63,11 @@ def run_continual_learning_experiment(proposer_mode: str = "generic_enumeration"
         gate = RegressionGate(benchmarks_dir=benchmarks_dir)
         consolidator = Consolidator(adapter_bank=bank, regression_gate=gate)
 
-        config = EveConfig(max_falsification_rounds=8, proposer_mode=proposer_mode)
+        config = EveConfig(
+            max_falsification_rounds=8,
+            proposer_mode=proposer_mode,
+            use_oe_enumerator=False,
+        )
         loop = CEGISLoop(config, knowledge_library=kb)
 
         # Baseline evaluation on general coding probe
